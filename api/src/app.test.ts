@@ -53,6 +53,33 @@ describe("the API", () => {
     expect(await response.json()).toEqual({ message: "There is no route at this address." });
   });
 
+  it("answers in the language of the Accept-Language header", async () => {
+    const response = await app.request("/api/no-such-route", {
+      headers: { "accept-language": "de-AT, en;q=0.5" },
+    });
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ message: "Unter dieser Adresse gibt es keine Route." });
+  });
+
+  it("answers a refused body in German with the refused fields, not the English summary", async () => {
+    const post = (body: string) =>
+      app.request("/api/auth/link", {
+        method: "POST",
+        headers: { "content-type": "application/json", "accept-language": "de" },
+        body,
+      });
+
+    const refused = await post('{"email":5}');
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({
+      message: "Die Anfrage enthält ungültige Angaben (email). Prüfe deine Eingaben.",
+    });
+
+    const malformed = await post("{not json");
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ message: "Die Anfrage ist ungültig." });
+  });
+
   it("sets the security headers on every answer", async () => {
     // The verify route hands out the 302 that the sign-in library builds. That answer, too,
     // must carry the headers, so a real sign-in link is opened here.

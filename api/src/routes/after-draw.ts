@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import type { Auth } from "../auth/auth";
 import { type Db, rowsOf } from "../db/client";
-import { assignments, exchanges, memberships } from "../db/schema";
+import { assignments, exchanges, memberships, profiles } from "../db/schema";
 import { addMember, removeMember } from "../draw/repair";
 import type { Env } from "../env";
 import {
@@ -11,25 +11,13 @@ import {
   type MembershipRow,
   memberAccess,
   memberOf,
-  NO_EXCHANGE,
   partyStarted,
   readExclusions,
 } from "../http/access";
 import { afterResponse } from "../http/after-response";
+import { errorsOf, storedLocale } from "../i18n";
 import { renderMatchChangedMail, renderMatchReadyMail } from "../mail/match-ready-mail";
 import type { MailTransport } from "../mail/transport";
-
-const ORGANIZER_ONLY = "Only the organizer can do that.";
-const ENDED = "This exchange ended.";
-const NO_DRAW = "The draw has not happened yet.";
-const CHANGED = "The exchange changed. Ask for the page again.";
-const PARTY_STARTED = "The party has started.";
-const NOT_ACCEPTED = "This person has not accepted the invite yet.";
-const IN_DRAW_ALREADY = "This person is in the draw already.";
-const TOO_FEW = "A draw needs at least two people. Add another person before you remove this one.";
-const NO_PLACE = "The exclusions leave no place for this person. Draw again for everyone.";
-const NO_WAY_TO_CLOSE =
-  "The exclusions leave no way to close the gap that this person leaves. Draw again for everyone.";
 
 type Deps = { db: Db; auth: Auth; mail: MailTransport; settings: Env };
 
@@ -65,24 +53,24 @@ export function afterDrawRoutes(deps: Deps) {
     const access = await memberAccess(deps, c);
     if (access instanceof Response) return access;
     if (access.membership.role !== "organizer") {
-      return c.json({ message: ORGANIZER_ONLY }, 403);
+      return c.json({ message: errorsOf(c).organizerOnly }, 403);
     }
     const { exchange } = access;
-    if (exchange.status === "ended") return c.json({ message: ENDED }, 409);
+    if (exchange.status === "ended") return c.json({ message: errorsOf(c).ended }, 409);
     const drawId = exchange.currentDrawId;
     if (exchange.status !== "drawn" || drawId === null) {
-      return c.json({ message: NO_DRAW }, 409);
+      return c.json({ message: errorsOf(c).noDraw }, 409);
     }
     // Once the party has started no pair moves, as no draw runs (`partyStarted`).
-    if (partyStarted(exchange.partyAt)) return c.json({ message: PARTY_STARTED }, 409);
+    if (partyStarted(exchange.partyAt)) return c.json({ message: errorsOf(c).partyStarted }, 409);
     const member = await memberOf(deps.db, exchange.id, c.req.param("memberId"));
-    if (!member) return c.json({ message: NO_EXCHANGE }, 404);
-    if (member.acceptedAt === null) return c.json({ message: NOT_ACCEPTED }, 409);
+    if (!member) return c.json({ message: errorsOf(c).noExchange }, 404);
+    if (member.acceptedAt === null) return c.json({ message: errorsOf(c).personNotAccepted }, 409);
 
     const drawn = await readDrawn(deps.db, drawId);
-    if (drawn.has(member.id)) return c.json({ message: IN_DRAW_ALREADY }, 409);
+    if (drawn.has(member.id)) return c.json({ message: errorsOf(c).inDrawAlready }, 409);
     const result = addMember(drawn, await readExclusions(deps.db, exchange.id), member.id);
-    if (!result.ok) return c.json({ message: NO_PLACE, needsNewDraw: true }, 409);
+    if (!result.ok) return c.json({ message: errorsOf(c).noPlace, needsNewDraw: true }, 409);
 
     const pairs = pairsOf(result.assignment, [...result.changed, member.id]);
     const change = {
@@ -98,7 +86,17 @@ export function afterDrawRoutes(deps: Deps) {
     notifyMatchChanged(deps, exchange.id, result.changed);
     let mailFailed = false;
     try {
-      const ready = renderMatchReadyMail({ appUrl: deps.settings.appUrl });
+      // In the language of the new member, not in the one of the organizer.
+      const [profile] = member.userId
+        ? await deps.db
+            .select({ locale: profiles.locale })
+            .from(profiles)
+            .where(eq(profiles.userId, member.userId))
+        : [];
+      const ready = renderMatchReadyMail({
+        appUrl: deps.settings.appUrl,
+        locale: storedLocale(profile?.locale),
+      });
       await deps.mail.send({ to: member.email, ...ready });
     } catch {
       mailFailed = true;
@@ -126,20 +124,20 @@ export async function removeAfterDraw(
   member: MembershipRow,
 ): Promise<Response> {
   const drawId = exchange.currentDrawId;
-  if (drawId === null) return c.json({ message: NO_DRAW }, 409);
+  if (drawId === null) return c.json({ message: errorsOf(c).noDraw }, 409);
 
   const drawn = await readDrawn(deps.db, drawId);
   let changed: readonly string[] = [];
   let pairs: readonly Pair[] = [];
   if (drawn.has(member.id)) {
     // A member of the draw leaves a gap that moves pairs: not once the party has started.
-    if (partyStarted(exchange.partyAt)) return c.json({ message: PARTY_STARTED }, 409);
+    if (partyStarted(exchange.partyAt)) return c.json({ message: errorsOf(c).partyStarted }, 409);
     const exclusions = await readExclusions(deps.db, exchange.id);
     const result = removeMember(drawn, exclusions, member.id);
     if (!result.ok) {
       return result.reason.kind === "too-few"
-        ? c.json({ message: TOO_FEW }, 409)
-        : c.json({ message: NO_WAY_TO_CLOSE, needsNewDraw: true }, 409);
+        ? c.json({ message: errorsOf(c).tooFewToRemove }, 409)
+        : c.json({ message: errorsOf(c).noWayToClose, needsNewDraw: true }, 409);
     }
     changed = result.changed;
     pairs = pairsOf(result.assignment, changed);
@@ -256,9 +254,9 @@ async function refused(db: Db, c: Context, change: Change): Promise<Response> {
       .select({ started: sql<boolean>`${exchanges.partyAt} <= now()` })
       .from(exchanges)
       .where(eq(exchanges.id, change.exchangeId));
-    if (row?.started) return c.json({ message: PARTY_STARTED }, 409);
+    if (row?.started) return c.json({ message: errorsOf(c).partyStarted }, 409);
   }
-  return c.json({ message: CHANGED }, 409);
+  return c.json({ message: errorsOf(c).changed }, 409);
 }
 
 /**
@@ -273,14 +271,20 @@ function notifyMatchChanged(deps: Deps, exchangeId: string, santas: readonly str
   if (santas.length === 0) return;
   afterResponse(`the match-changed mails of exchange ${exchangeId}`, async () => {
     const rows = await deps.db
-      .select({ email: memberships.email })
+      .select({ email: memberships.email, locale: profiles.locale })
       .from(memberships)
+      .leftJoin(profiles, eq(profiles.userId, memberships.userId))
       .where(and(inArray(memberships.id, [...santas]), isNotNull(memberships.acceptedAt)));
-    const changed = renderMatchChangedMail({ appUrl: deps.settings.appUrl });
     let failed = false;
     for (const row of rows) {
       try {
-        await deps.mail.send({ to: row.email, ...changed });
+        await deps.mail.send({
+          to: row.email,
+          ...renderMatchChangedMail({
+            appUrl: deps.settings.appUrl,
+            locale: storedLocale(row.locale),
+          }),
+        });
       } catch {
         failed = true;
       }

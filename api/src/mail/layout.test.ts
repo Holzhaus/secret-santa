@@ -2,8 +2,10 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { de } from "../i18n/de";
+import { en } from "../i18n/en";
 import { renderInviteMail } from "./invite-mail";
-import { IGNORE_NOTE, PICTURES, renderMail } from "./layout";
+import { PICTURES, renderMail } from "./layout";
 import { renderMatchChangedMail, renderMatchReadyMail } from "./match-ready-mail";
 import { renderSignInMail } from "./sign-in-mail";
 
@@ -31,25 +33,25 @@ const mails = {
     }),
     url: inviteUrl,
     button: "Join the exchange",
-    picture: PICTURES.scene,
+    picture: { ...PICTURES.scene, alt: en.mail.pictures.scene },
   },
   "sign-in": {
     mail: renderSignInMail({ appUrl, url: signInUrl }),
     url: signInUrl,
     button: "Sign in",
-    picture: PICTURES.box,
+    picture: { ...PICTURES.box, alt: en.mail.pictures.box },
   },
   "match ready": {
     mail: renderMatchReadyMail({ appUrl }),
     url: `${appUrl}/`,
     button: "Open the app",
-    picture: PICTURES.glow,
+    picture: { ...PICTURES.glow, alt: en.mail.pictures.glow },
   },
   "match changed": {
     mail: renderMatchChangedMail({ appUrl }),
     url: `${appUrl}/`,
     button: "Open the app",
-    picture: PICTURES.glow,
+    picture: { ...PICTURES.glow, alt: en.mail.pictures.glow },
   },
 };
 
@@ -80,8 +82,32 @@ describe.each(Object.entries(mails))("the %s mail", (_name, { mail, url, button,
 
   it("is a complete HTML document with a hidden preview line", () => {
     expect(mail.html.startsWith("<!DOCTYPE html>")).toBe(true);
+    expect(mail.html).toContain('<html lang="en" ');
     expect(mail.html).toContain(`<title>${mail.subject}</title>`);
     expect(mail.html).toMatch(/<div style="display:none;[^"]*">[^<]+<\/div>/);
+  });
+});
+
+describe("a mail in German", () => {
+  it("has the German texts, the lang of the page, and the German pictures", () => {
+    const mail = renderMatchReadyMail({ appUrl, locale: "de" });
+    expect(mail.subject).toBe("Dein Los ist bereit");
+    expect(mail.html).toContain('<html lang="de" ');
+    expect(mail.html).toContain(`alt="${de.mail.pictures.glow}"`);
+    expect(mail.text).toContain(de.mail.ignore);
+  });
+
+  it("shows the budget and the party in German, with a 24-hour clock", () => {
+    const mail = renderInviteMail({
+      appUrl,
+      exchange: { ...exchange, currency: "EUR", partyAt: new Date("2026-12-24T17:30:00Z") },
+      organizerName: "Nora",
+      url: inviteUrl,
+      timeZone: "Europe/Berlin",
+      locale: "de",
+    });
+    expect(mail.subject).toBe("Du bist zu Family Christmas 2026 eingeladen");
+    expect(mail.text).toContain("Budget: 50\u00a0€\nFeier: 24. Dez., 18:30 Uhr MEZ\n");
   });
 });
 
@@ -181,7 +207,7 @@ describe("the layout", () => {
       picture: "glow",
       title: "Title",
       button: { label: "Open the app", url: `${appUrl}/` },
-      note: IGNORE_NOTE,
+      note: en.mail.ignore,
       text: ["Text"],
     });
     expect(mail.html.match(/<p /g)).toHaveLength(2);
